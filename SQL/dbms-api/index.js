@@ -10,8 +10,21 @@ let commandQueue = [];
 let isProcessing = false;
 let isRestarting = false;
 
-app.use(cors());
-app.use(express.json());
+const origins = ['http://127.0.0.1:3000', 'http://localhost:3000'];
+app.disable('x-powered-by');
+app.use((req, res, next) => {
+  const origin = req.get('origin');
+  if (!['127.0.0.1', 'localhost'].includes(req.hostname) ||
+      (origin && !origins.includes(origin))) {
+    return res.sendStatus(403);
+  }
+  next();
+});
+app.use(cors({ origin: origins }));
+app.use(express.json({ limit: '16kb', inflate: false }));
+app.use((err, req, res, next) => {
+  res.status(err.status || 400).json({ error: true, output: 'Invalid request body' });
+});
 
 // Error-tolerant DBMS process management
 function startDBMS() {
@@ -27,6 +40,7 @@ function startDBMS() {
       }
     );
 
+    dbmsProcess.stdin.on('error', (err) => console.error('DBMS input:', err.message));
     dbmsProcess.on('error', (err) => {
       console.error('DBMS Process Error:', err.message);
       scheduleRestart();
@@ -67,7 +81,8 @@ function scheduleRestart() {
 // Robust command processing
 async function processCommand(command, res) {
   return new Promise((resolve) => {
-    if (!dbmsProcess || dbmsProcess.killed) {
+    const child = dbmsProcess;
+    if (!child || isRestarting || child.killed || !child.stdin.writable) {
       res.status(503).json({ 
         output: 'DBMS is temporarily unavailable. Please try again shortly.',
         error: true
@@ -81,22 +96,17 @@ async function processCommand(command, res) {
 
     const cleanup = () => {
       clearTimeout(timeoutId);
-      dbmsProcess.stdout.off('data', dataHandler);
+      child.stdout.off('data', dataHandler);
+      child.off('exit', unavailable);
     };
 
     const dataHandler = (data) => {
       output += data.toString();
       
-      // Reset timeout on any output
-      clearTimeout(timeoutId);
-      timeoutId = setTimeout(() => {
-        cleanup();
-        res.status(504).json({
-          output: 'Command timed out',
-          error: true
-        });
-        resolve();
-      }, commandTimeout);
+      if (output.length > 1024 * 1024) {
+        abort(502, 'Response too large');
+        return;
+      }
 
       // Detect command completion
       if (/(\n|\r\n)[\w]+> $/.test(output)) {
@@ -104,7 +114,6 @@ async function processCommand(command, res) {
         
         const cleanOutput = output
           .replace(/(\n|\r\n)[\w]+> $/, '')
-          .replace(new RegExp(command), '')
           .trim();
 
         res.json({ 
@@ -115,19 +124,20 @@ async function processCommand(command, res) {
       }
     };
 
-    timeoutId = setTimeout(() => {
+    const abort = (status, message) => {
       cleanup();
-      res.status(504).json({
-        output: 'Command timed out',
-        error: true
-      });
+      if (child.exitCode === null && !child.killed) child.kill();
+      res.status(status).json({ output: message, error: true });
       resolve();
-    }, commandTimeout);
+    };
+    const unavailable = () => abort(503, 'DBMS unavailable');
+    child.once('exit', unavailable);
+    timeoutId = setTimeout(() => abort(504, 'Command timed out'), commandTimeout);
 
-    dbmsProcess.stdout.on('data', dataHandler);
+    child.stdout.on('data', dataHandler);
     
     try {
-      dbmsProcess.stdin.write(`${command}\n`);
+      child.stdin.write(`${command}\n`);
     } catch (err) {
       cleanup();
       res.status(500).json({
@@ -142,14 +152,18 @@ async function processCommand(command, res) {
 // Queue management with error handling
 app.post('/execute', async (req, res) => {
   try {
-    const command = req.body.command;
-    if (!command || typeof command !== 'string') {
+    const command = req.body?.command;
+    if (typeof command !== 'string' || !command.trim() ||
+        /[\r\n\0\x1a]/.test(command) || /^exit$/i.test(command.trim())) {
       return res.status(400).json({
         output: 'Invalid command format',
         error: true
       });
     }
 
+    if (commandQueue.length >= 32) {
+      return res.status(429).json({ error: true, output: 'Command queue full' });
+    }
     commandQueue.push({ command, res });
     
     if (!isProcessing) {
@@ -180,36 +194,27 @@ app.post('/execute', async (req, res) => {
 // Health check endpoint
 app.get('/health', (req, res) => {
   res.json({
-    status: dbmsProcess && !dbmsProcess.killed ? 'healthy' : 'unhealthy',
+    status: !isRestarting && dbmsProcess && !dbmsProcess.killed ? 'healthy' : 'unhealthy',
     queueLength: commandQueue.length
   });
 });
 
 // Start the server with error handling
-const server = app.listen(port, () => {
-  console.log(`API server running on http://localhost:${port}`);
-  startDBMS();
-});
+module.exports = app;
+if (require.main === module) startServer();
 
-// Handle server errors
-server.on('error', (err) => {
-  console.error('Server error:', err);
-  process.exit(1);
-});
-
-// Graceful shutdown
-process.on('SIGTERM', () => {
-  console.log('Shutting down gracefully...');
-  server.close(() => {
-    if (dbmsProcess) dbmsProcess.kill();
-    process.exit(0);
+function startServer() {
+  const server = app.listen(port, '127.0.0.1', () => {
+    console.log(`API server running on http://127.0.0.1:${port}`);
+    startDBMS();
   });
-});
 
-process.on('SIGINT', () => {
-  console.log('Received SIGINT. Shutting down...');
-  server.close(() => {
-    if (dbmsProcess) dbmsProcess.kill();
-    process.exit(0);
-  });
-});
+  function shutdown() {
+    server.close(() => {
+      if (dbmsProcess) dbmsProcess.kill();
+      process.exit(0);
+    });
+  }
+  process.on('SIGTERM', shutdown);
+  process.on('SIGINT', shutdown);
+}
